@@ -1,6 +1,5 @@
 .venv/
-# .gitignore
-certs/
+swish_certs/
 *.p12
 *.key
 *.csr

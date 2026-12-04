@@ -140,7 +140,7 @@ MAX_ORGANIZER_CATEGORIES = 5   # keep equal to MAX_TAGS in the app
 LEGACY_HASH_FN = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CERT_DIR = os.path.join(BASE_DIR, "certs")
+CERT_DIR = os.path.join(BASE_DIR, "swish_certs")
 
 SWISH_BASE = os.environ.get("SWISH_BASE_URL", "https://mss.cpc.getswish.net/swish-cpcapi").rstrip("/")
 SWISH_CERT_PATH = os.environ.get("SWISH_CERT_PATH") or os.path.join(CERT_DIR, "Swish_Merchant_TestCertificate_1234679304.pem")
