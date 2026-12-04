@@ -133,20 +133,27 @@ COMPANY_FIELD_LIMITS = {
 }
 PHONE_MAX = 20
 MAX_ORGANIZER_CATEGORIES = 5   # keep equal to MAX_TAGS in the app
- 
+
+
 # Set to your OLD _hash_personnummer while rows with legacy SHA-256 hashes exist.
 # It must produce exactly the old hash from the raw value. Set to None afterwards.
 LEGACY_HASH_FN = None
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CERT_DIR = os.path.join(BASE_DIR, "certs")
+
 SWISH_BASE = os.environ.get("SWISH_BASE_URL", "https://mss.cpc.getswish.net/swish-cpcapi").rstrip("/")
-SWISH_CERT_PATH = os.environ.get("SWISH_CERT_PATH")
-SWISH_KEY_PATH = os.environ.get("SWISH_KEY_PATH")
-SWISH_CA = os.environ.get("SWISH_CA_PATH")
+SWISH_CERT_PATH = os.environ.get("SWISH_CERT_PATH") or os.path.join(CERT_DIR, "Swish_Merchant_TestCertificate_1234679304.pem")
+SWISH_KEY_PATH = os.environ.get("SWISH_KEY_PATH") or os.path.join(CERT_DIR, "Swish_Merchant_TestCertificate_1234679304.key")
+SWISH_CA = os.environ.get("SWISH_CA_PATH") or os.path.join(CERT_DIR, "Swish_TLS_RootCA.pem")
 YOUR_SWISH_NUMBER = os.environ.get("SWISH_PLATFORM_NUMBER")
 SWISH_CALLBACK_URL = (os.environ.get("SWISH_CALLBACK_URL") or "").rstrip("/")
 
-SWISH_CERT = (SWISH_CERT_PATH, SWISH_KEY_PATH) if SWISH_CERT_PATH and SWISH_KEY_PATH else None
-SWISH_CONFIGURED = bool(SWISH_CERT and SWISH_CA and YOUR_SWISH_NUMBER and SWISH_CALLBACK_URL)
+SWISH_CERT = (SWISH_CERT_PATH, SWISH_KEY_PATH)
+SWISH_CONFIGURED = bool(
+    os.path.exists(SWISH_CERT_PATH) and os.path.exists(SWISH_KEY_PATH)
+    and os.path.exists(SWISH_CA) and YOUR_SWISH_NUMBER and SWISH_CALLBACK_URL
+)
 
 PAYMENT_PUT_URL = f"{SWISH_BASE}/api/v2/paymentrequests"
 PAYMENT_GET_URL = f"{SWISH_BASE}/api/v1/paymentrequests"
@@ -249,7 +256,6 @@ class KidsProfileImages(db.Model):
 
     kid = db.relationship('KidsProfile',back_populates='image')
  
-
 
 # Observe!! total events and participants are calculated properties, not stored in DB. This is to avoid denormalization issues and ensure real-time accuracy.
 
@@ -410,7 +416,6 @@ class EventCoverImage(db.Model):
     image_url = db.Column(db.String(500),nullable=False)
     uploaded_at = db.Column(db.DateTime(timezone=True),default=lambda: datetime.now(timezone.utc))
     event = db.relationship('Event', back_populates='cover_image')
-
 
 
 class EventImage(db.Model):
@@ -800,6 +805,7 @@ class TransactionStatus(enum.Enum):
     refunded     = 'refunded'     # refund processed
     cancelled    = 'cancelled'    # user or admin cancelled
 
+        
 
 class EventTransaction(db.Model):
     __tablename__ = 'event_transactions'
@@ -825,6 +831,7 @@ class EventTransaction(db.Model):
     swish_payment_reference = db.Column(db.String(100), unique=True, nullable=True)
  
     status = db.Column(db.Enum(TransactionStatus), default=TransactionStatus.pending, nullable=False)
+    error_code = db.Column(db.String(50), nullable=True)   # Swish errorCode, if any
  
     # CHANGED: timezone-aware, plus new lifecycle columns
     created_at       = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
@@ -2317,12 +2324,6 @@ def _money(value) -> Decimal:
     return Decimal(str(value)).quantize(CENTS, rounding=ROUND_HALF_UP)
 
 
-# ── TESTING ONLY - REMOVE IN PRODUCTION ────────────────────
-
-def fail(msg: str) -> None:
-    print(f"\n❌ {msg}")
-    sys.exit(1)
-
 def _swish_amount_matches(txn, sw: dict) -> bool:
     try:
         return (
@@ -2336,7 +2337,7 @@ def _swish_amount_matches(txn, sw: dict) -> bool:
 
 def _apply_swish_status(txn, sw: dict) -> None:
     if txn.status != TransactionStatus.pending:
-        return  # redan slutgiltig; callbacks kan komma flera gånger
+        return  # already final; callbacks can arrive several times
 
     status = (sw.get("status") or "").upper()
 
@@ -2361,10 +2362,12 @@ def _apply_swish_status(txn, sw: dict) -> None:
     elif status in ("DECLINED", "ERROR"):
         app.logger.info("Swish %s for %s (%s)", status, txn.swish_reference, sw.get("errorCode"))
         txn.status = TransactionStatus.failed
+        txn.error_code = sw.get("errorCode")
 
     elif status == "CANCELLED":
         txn.status = TransactionStatus.cancelled
-    # CREATED: väntar fortfarande
+        txn.error_code = sw.get("errorCode")
+    # CREATED: still waiting
 
 
 def _reconcile(txn) -> None:
@@ -2780,15 +2783,6 @@ def handle_leave_map(data):
 
 
 def broadcast_event_to_map(event_location):
-    print(f"\n{'='*60}")
-    print(f"📡 BROADCAST_EVENT_TO_MAP CALLED")
-    print(f"{'='*60}")
-    print(f"Location ID: {event_location.id}")
-    print(f"Coordinates: ({event_location.latitude}, {event_location.longitude})")
-
-    # 🔴 DEBUG: Check state
-    print(f"📊 Current map_viewers: {map_viewers}")
-    print(f"📊 active_connections: {active_connections}")
 
     if not map_viewers:
         print(f"⚠️  WARNING: No map viewers connected! Broadcast won't reach anyone")
@@ -2829,21 +2823,16 @@ def broadcast_event_to_map(event_location):
             'status': 'ongoing' if event.is_ongoing else ('past' if event.is_past else 'upcoming'),
         }
 
-        print(f"📊 Map viewers currently connected: {len(map_viewers)}")
-        print(f"   Viewer IDs: {list(map_viewers.keys())}")
-        print(f"🚀 Broadcasting to room='map'")
-        print(f"   Event: {event_dto['event_name']}")
-
         socketio.emit('new_event_on_map', event_dto, room='map')
-
-        print(f"✅ Broadcast emitted successfully")
-        print(f"{'='*60}\n")
 
     except Exception as e:
         print(f"❌ ERROR in broadcast_event_to_map: {e}")
         import traceback
         traceback.print_exc()
         print(f"{'='*60}\n")
+        
+        
+        
 
 
 
@@ -7223,131 +7212,6 @@ def get_payment_status(payment_ref: str):
         "amount": str(txn.amount),
         "currency": txn.currency,
     }), 200
-    
-
-# ── POST /event/<id>/payout ──────────────────────────────────────────────────
- 
-# @app.route("/event/<int:event_id>/payout", methods=["POST"])
-# def trigger_payout(event_id: int):
-#     user = get_current_user_from_token()
-#     if not user:
-#         return jsonify({"error": "Unauthorized"}), 401
- 
-#     event = db.get_or_404(Event, event_id)
-#     organizer = event.event_organizer
-#     if not organizer or organizer.user_id != user.id:
-#         return jsonify({"error": "Forbidden"}), 403
-#     if not event.is_past:
-#         return jsonify({"error": "Payout is only possible after the event has ended"}), 400
- 
-#     details = organizer.payment_details
-#     if not details or not details.swish_verified:
-#         return jsonify({"error": "Organizer has no verified Swish number"}), 400
- 
-#     txns = EventTransaction.query.filter_by(
-#         event_id=event_id, status=TransactionStatus.completed
-#     ).all()
-#     if not txns:
-#         return jsonify({"error": "No paid transactions for this event"}), 400
- 
-#     gross = sum((_money(t.amount) for t in txns), Decimal("0.00"))
-#     fee = (gross * PLATFORM_FEE_RATE).quantize(CENTS, rounding=ROUND_HALF_UP)
-#     payout_amount = gross - fee
-#     if payout_amount <= 0:
-#         return jsonify({"error": "Nothing to pay out"}), 400
- 
-#     ref = _make_ref()
- 
-#     # Persist first. The partial unique index allows one active payout per event.
-#     payout = EventPayout(
-#         event_id=event_id,
-#         event_organizer_id=organizer.id,
-#         gross_amount=gross,
-#         platform_fee=fee,
-#         payout_amount=payout_amount,
-#         currency="SEK",
-#         swish_reference=ref,
-#         status=PayoutStatus.processing,
-#     )
-#     db.session.add(payout)
-#     try:
-#         db.session.commit()
-#     except IntegrityError:
-#         db.session.rollback()
-#         return jsonify({"error": "A payout already exists for this event"}), 409
- 
-#     payload = {
-#         "payoutInstructionUUID": ref,
-#         "payerPaymentReference": ref,
-#         "payerAlias": YOUR_SWISH_NUMBER,
-#         "payeeAlias": details.swish_number,   # digits only, e.g. 46701234567
-#         "payeeSSN": _get_payee_ssn(organizer),
-#         "amount": str(payout_amount),
-#         "currency": "SEK",
-#         "payoutType": "PAYOUT",
-#         "message": f"Utbetalning event {event_id}"[:50],
-#         "instructionDate": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-#         "signingCertificateSerialNumber": _signing_serial(),
-#     }
- 
-#     # Serialise once and embed the same string, so the signed bytes equal the sent bytes.
-#     payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-#     body = (
-#         '{"payload":' + payload_json
-#         + ',"callbackUrl":' + json.dumps(f"{SWISH_CALLBACK_URL}/swish/payout-callback")
-#         + ',"signature":' + json.dumps(_sign(payload_json))
-#         + "}"
-#     )
- 
-#     try:
-#         resp = requests.post(
-#             PAYOUT_URL,
-#             data=body.encode("utf-8"),
-#             headers={"Content-Type": "application/json"},
-#             cert=SWISH_CERT, verify=SWISH_CA, timeout=TIMEOUT,
-#         )
-#     except requests.RequestException:
-#         # Do NOT mark failed or retry blindly: Swish may have accepted it.
-#         app.logger.exception("Swish payout POST failed for %s", ref)
-#         return jsonify({"error": "Could not reach Swish. Payout status unknown.",
-#                         "payout_reference": ref}), 502
- 
-#     if resp.status_code not in (200, 201):
-#         app.logger.error("Swish rejected payout %s: %s %s", ref, resp.status_code, resp.text)
-#         payout.status = PayoutStatus.failed
-#         db.session.commit()
-#         return jsonify({"error": "Swish rejected the payout"}), 400
- 
-#     return jsonify({
-#         "payout_reference": ref,
-#         "gross_amount": str(gross),
-#         "platform_fee": str(fee),
-#         "payout_amount": str(payout_amount),
-#     }), 200
- 
- 
-# @app.route("/swish/payout-callback", methods=["POST"])
-# def swish_payout_callback():
-#     data = request.get_json(silent=True) or {}
-#     ref = data.get("payoutInstructionUUID") or data.get("id")
-#     payout = EventPayout.query.filter_by(swish_reference=ref).first() if ref else None
-#     if not payout or payout.status != PayoutStatus.processing:
-#         return "", 200
- 
-#     try:
-#         resp = _swish_get(f"{PAYOUT_URL}/{ref}")
-#     except requests.RequestException:
-#         app.logger.exception("Swish payout GET failed for %s", ref)
-#         return "", 200
-#     if resp.status_code == 200:
-#         status = (resp.json().get("status") or "").upper()   # confirm status names in the docs
-#         if status == "PAID":
-#             payout.status = PayoutStatus.completed
-#             payout.completed_at = datetime.now(timezone.utc)
-#         elif status == "ERROR":
-#             payout.status = PayoutStatus.failed
-#         db.session.commit()
-#     return "", 200
 
 
 # ─────────────────────────────────────────────────────────────────────────────

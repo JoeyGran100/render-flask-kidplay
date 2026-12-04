@@ -1,1 +1,6 @@
 .venv/
+# .gitignore
+certs/
+*.p12
+*.key
+*.csr
